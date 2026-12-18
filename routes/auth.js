@@ -5,20 +5,65 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('../config/db');
 const { generateUniqueUsername } = require('../utils/usernameGenerator');
+const { initFirebaseAdmin } = require('../config/firebaseAdmin');
+
+const JWT_SECRET =
+  process.env.JWT_SECRET || 'super_secure_jwt_secret_key_change_in_production_2026';
+
+function normalizePhone(phone, defaultCountryCode = '91') {
+  const rawPhone = (phone || '').trim();
+  if (!rawPhone) {
+    return { rawPhone: '', digitsOnly: '', e164Phone: null };
+  }
+
+  const digitsOnly = rawPhone.replace(/\D/g, '');
+  if (!digitsOnly) {
+    return { rawPhone, digitsOnly: '', e164Phone: null };
+  }
+
+  let e164Phone;
+  if (rawPhone.startsWith('+')) {
+    e164Phone = `+${digitsOnly}`;
+  } else if (digitsOnly.length === 10) {
+    e164Phone = `+${defaultCountryCode}${digitsOnly}`;
+  } else if (digitsOnly.length > 10 && digitsOnly.startsWith(defaultCountryCode)) {
+    e164Phone = `+${digitsOnly}`;
+  } else {
+    e164Phone = `+${digitsOnly}`;
+  }
+
+  return { rawPhone, digitsOnly, e164Phone };
+}
+
+function handlePgUniqueError(err, res, fallbackMessage) {
+  if (err && err.code === '23505') {
+    const detail = `${err.detail || ''} ${err.constraint || ''}`.toLowerCase();
+    if (detail.includes('phone')) {
+      return res.status(409).json({ error: 'Is mobile number se pehle hi account bana hua hai.' });
+    }
+    if (detail.includes('email')) {
+      return res.status(409).json({ error: 'Is email se pehle hi account bana hua hai.' });
+    }
+    if (detail.includes('username')) {
+      return res.status(409).json({ error: 'Yeh username pehle se liya ja chuka hai.' });
+    }
+  }
+  return res.status(500).json({ error: fallbackMessage });
+}
 
 // --- 1. SIGN UP ROUTE (Email & Password based) ---
 router.post('/signup', async (req, res) => {
   try {
-    const { 
-      first_name, 
-      last_name, 
-      name, 
-      username, 
-      email, 
-      password, 
-      phone, 
-      role = 'rider', 
-      photo_url 
+    const {
+      first_name,
+      last_name,
+      name,
+      username,
+      email,
+      password,
+      phone,
+      role = 'rider',
+      photo_url,
     } = req.body;
 
     let fName = (first_name || '').trim();
@@ -38,6 +83,23 @@ router.post('/signup', async (req, res) => {
     const existingUser = await db.query('SELECT id FROM users WHERE LOWER(email) = $1', [cleanEmail]);
     if (existingUser.rows.length > 0) {
       return res.status(400).json({ error: 'Is email se pehle hi account bana hua hai.' });
+    }
+
+    const { rawPhone, digitsOnly, e164Phone } = normalizePhone(phone);
+    if (e164Phone) {
+      const phoneCandidates = Array.from(
+        new Set([e164Phone, rawPhone, digitsOnly].filter(Boolean))
+      );
+
+      const existingPhone = await db.query(
+        'SELECT id FROM users WHERE phone = ANY($1::text[])',
+        [phoneCandidates]
+      );
+      if (existingPhone.rows.length > 0) {
+        return res.status(409).json({
+          error: 'Is mobile number se pehle hi account bana hua hai.',
+        });
+      }
     }
 
     const fullName = `${fName} ${lName}`.trim();
@@ -63,18 +125,18 @@ router.post('/signup', async (req, res) => {
 
     const insertQuery = `
       INSERT INTO users (
-        name, 
-        first_name, 
-        last_name, 
-        username, 
-        email, 
-        password_hash, 
-        phone, 
-        role, 
-        is_verified, 
+        name,
+        first_name,
+        last_name,
+        username,
+        email,
+        password_hash,
+        phone,
+        role,
+        is_verified,
         profile_image_url
-      ) 
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, $9) 
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, $9)
       RETURNING id, name, first_name, last_name, username, email, phone, role, is_verified, profile_image_url, created_at;
     `;
 
@@ -85,16 +147,15 @@ router.post('/signup', async (req, res) => {
       finalUsername,
       cleanEmail,
       hashedPassword,
-      phone || null,
+      e164Phone,
       role,
       photo_url || null,
     ]);
 
     const createdUser = newUser.rows[0];
-
     const token = jwt.sign(
       { userId: createdUser.id, role: createdUser.role },
-      process.env.JWT_SECRET || 'super_secure_jwt_secret_key_change_in_production_2026',
+      JWT_SECRET,
       { expiresIn: '7d' }
     );
 
@@ -106,7 +167,7 @@ router.post('/signup', async (req, res) => {
     });
   } catch (err) {
     console.error('Signup error:', err);
-    return res.status(500).json({ error: 'Server Error during signup' });
+    return handlePgUniqueError(err, res, 'Server Error during signup');
   }
 });
 
@@ -119,7 +180,7 @@ router.post('/login', async (req, res) => {
     }
 
     const userRes = await db.query(
-      'SELECT * FROM users WHERE LOWER(email) = LOWER($1)', 
+      'SELECT * FROM users WHERE LOWER(email) = LOWER($1)',
       [email.trim()]
     );
 
@@ -138,7 +199,7 @@ router.post('/login', async (req, res) => {
     if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$')) {
       passwordMatches = await bcrypt.compare(password, storedHash);
     } else {
-      passwordMatches = (password === storedHash);
+      passwordMatches = password === storedHash;
     }
 
     if (!passwordMatches) {
@@ -147,7 +208,7 @@ router.post('/login', async (req, res) => {
 
     const token = jwt.sign(
       { userId: user.id, role: user.role },
-      process.env.JWT_SECRET || 'super_secure_jwt_secret_key_change_in_production_2026',
+      JWT_SECRET,
       { expiresIn: '7d' }
     );
 
@@ -170,32 +231,35 @@ router.post('/login', async (req, res) => {
 router.post('/send-otp', async (req, res) => {
   try {
     const { phone } = req.body;
-    if (!phone || phone.trim().length < 10) {
+    const { rawPhone, digitsOnly, e164Phone } = normalizePhone(phone);
+    if (!e164Phone || digitsOnly.length < 10) {
       return res.status(400).json({ error: 'Kripya valid 10-digit mobile number enter karein.' });
     }
 
-    const otp = Math.floor(1000 + Math.random() * 9000).toString(); // 4-digit OTP
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 mins expiry
+    const otp = Math.floor(1000 + Math.random() * 9000).toString();
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
-    // 🔹 Check if user already exists to record user_id
-    const userCheck = await db.query('SELECT id FROM users WHERE phone = $1', [phone.trim()]);
+    const candidates = Array.from(new Set([e164Phone, rawPhone, digitsOnly].filter(Boolean)));
+    const userCheck = await db.query(
+      'SELECT id FROM users WHERE phone = ANY($1::text[])',
+      [candidates]
+    );
     const userId = userCheck.rows.length > 0 ? userCheck.rows[0].id : null;
 
-    // 🔹 Insert or Update OTP with user_id linkage
     await db.query(
-      `INSERT INTO phone_otps (user_id, phone, otp, expires_at) 
+      `INSERT INTO phone_otps (user_id, phone, otp, expires_at)
        VALUES ($1, $2, $3, $4)
-       ON CONFLICT (phone) 
+       ON CONFLICT (phone)
        DO UPDATE SET user_id = $1, otp = $3, expires_at = $4, created_at = NOW()`,
-      [userId, phone.trim(), otp, expiresAt]
+      [userId, e164Phone, otp, expiresAt]
     );
 
-    console.log(`📱 [OTP] Phone: ${phone.trim()} | Code: ${otp} | UserID: ${userId || 'New User'}`);
+    console.log(`📱 [OTP] Phone: ${e164Phone} | Code: ${otp} | UserID: ${userId || 'New User'}`);
 
     return res.status(200).json({
       success: true,
-      message: 'OTP safaltapoorvak bhej diya gaya hai',
-      dev_otp: otp, // Testing ke liye
+      message: 'OTP Successfully Sent.',
+      ...(process.env.NODE_ENV !== 'production' && { dev_otp: otp }),
     });
   } catch (error) {
     console.error('Send OTP error:', error);
@@ -203,57 +267,71 @@ router.post('/send-otp', async (req, res) => {
   }
 });
 
-// File: routes/auth.js -> Replace router.post('/verify-otp', ...)
+// --- 2.2 PHONE OTP: VERIFY OTP / FIREBASE ID TOKEN ---
 router.post('/verify-otp', async (req, res) => {
+  const { phone, otp, firebase_verified, idToken } = req.body;
+  const { rawPhone, digitsOnly, e164Phone } = normalizePhone(phone);
+
+  if (!e164Phone || digitsOnly.length < 10) {
+    return res.status(400).json({ error: 'Please Enter valid mobile number.' });
+  }
+
+  let verifiedPhone = e164Phone;
+
+  if (firebase_verified) {
+    if (!idToken) {
+      return res.status(401).json({ error: 'Firebase ID token is required.' });
+    }
+    try {
+      const admin = initFirebaseAdmin();
+      const decoded = await admin.auth().verifyIdToken(idToken);
+      const tokenPhone = (decoded.phone_number || '').replace(/\s+/g, '');
+
+      if (!tokenPhone || tokenPhone !== e164Phone) {
+        return res.status(401).json({ error: 'Phone number does not match Firebase token.' });
+      }
+      verifiedPhone = tokenPhone;
+    } catch (err) {
+      console.error('Firebase token verification failed:', err.message);
+      return res.status(401).json({ error: 'Invalid or expired Firebase ID token.' });
+    }
+  } else {
+    if (!otp) {
+      return res.status(400).json({ error: 'Please Enter OTP.' });
+    }
+    const otpCandidates = Array.from(new Set([e164Phone, rawPhone, digitsOnly].filter(Boolean)));
+    const otpRes = await db.query(
+      `SELECT * FROM phone_otps WHERE phone = ANY($1::text[]) AND expires_at > NOW() ORDER BY created_at DESC LIMIT 1`,
+      [otpCandidates]
+    );
+    if (otpRes.rows.length === 0 || otpRes.rows[0].otp !== otp.toString().trim()) {
+      return res.status(400).json({ error: 'Invalid ya expired OTP hai.' });
+    }
+  }
+
   const client = await db.pool.connect();
   try {
-    const { phone, otp, firebase_verified } = req.body;
-    const cleanPhone = (phone || '').trim();
-
-    if (!cleanPhone || cleanPhone.length < 10) {
-      return res.status(400).json({ error: 'Kripya valid mobile number enter karein.' });
-    }
-
-    // Support both Firebase Phone Auth (firebase_verified: true) and DB phone_otps verification
-    if (!firebase_verified) {
-      if (!otp) {
-        return res.status(400).json({ error: 'Phone aur OTP dono anivarya hain.' });
-      }
-      const otpRes = await client.query(
-        `SELECT * FROM phone_otps WHERE phone = $1 AND expires_at > NOW()`,
-        [cleanPhone]
-      );
-      if (otpRes.rows.length === 0 || otpRes.rows[0].otp !== otp.toString().trim()) {
-        return res.status(400).json({ error: 'Invalid ya expired OTP hai.' });
-      }
-    }
-
     await client.query('BEGIN');
 
-    let userRes = await client.query(`SELECT * FROM users WHERE phone = $1`, [cleanPhone]);
-    let user;
+    const lookupCandidates = Array.from(
+      new Set([verifiedPhone, e164Phone, rawPhone, digitsOnly].filter(Boolean))
+    );
+    const userRes = await client.query(
+      `SELECT * FROM users WHERE phone = ANY($1::text[])`,
+      [lookupCandidates]
+    );
 
     if (userRes.rows.length === 0) {
-      const defaultName = `User_${cleanPhone.slice(-4)}`;
-      const generatedUsername = await generateUniqueUsername('User');
-      // Satisfy NOT NULL constraint on users.password_hash for phone-only signups
-      const nonReusableHash = await bcrypt.hash(`${cleanPhone}_${Date.now()}_${Math.random()}`, 10);
-      const placeholderEmail = `phone_${cleanPhone.replace(/\D/g, '')}_${Date.now()}@t3s.local`;
-
-      const newUserRes = await client.query(
-        `INSERT INTO users (
-          name, first_name, username, email, password_hash, phone, role, is_verified
-        )
-        VALUES ($1, $1, $2, $3, $4, $5, 'rider', false)
-        RETURNING *`,
-        [defaultName, generatedUsername, placeholderEmail, nonReusableHash, cleanPhone]
-      );
-      user = newUserRes.rows[0];
-    } else {
-      user = userRes.rows[0];
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        success: false,
+        requires_signup: true,
+        error: 'Account nahi mila. Kripya pehle signup karein.',
+      });
     }
 
-    // Security guard: block banned accounts
+    const user = userRes.rows[0];
+
     if (user.is_banned) {
       await client.query('ROLLBACK');
       return res.status(403).json({
@@ -262,14 +340,15 @@ router.post('/verify-otp', async (req, res) => {
     }
 
     if (!firebase_verified) {
-      await client.query(`DELETE FROM phone_otps WHERE phone = $1`, [cleanPhone]);
+      const otpCandidates = Array.from(new Set([e164Phone, rawPhone, digitsOnly].filter(Boolean)));
+      await client.query(`DELETE FROM phone_otps WHERE phone = ANY($1::text[])`, [otpCandidates]);
     }
 
     await client.query('COMMIT');
 
     const token = jwt.sign(
       { userId: user.id, role: user.role },
-      process.env.JWT_SECRET || 'super_secure_jwt_secret_key_change_in_production_2026',
+      JWT_SECRET,
       { expiresIn: '7d' }
     );
 
@@ -316,7 +395,7 @@ router.get('/user/:id', async (req, res) => {
   try {
     const userId = req.params.id;
     const user = await db.query(
-      `SELECT id, name, first_name, last_name, username, email, phone, role, profile_image_url, is_verified, created_at 
+      `SELECT id, name, first_name, last_name, username, email, phone, role, profile_image_url, is_verified, created_at
        FROM users WHERE id = $1`,
       [userId]
     );
@@ -337,10 +416,10 @@ router.get('/user/:id/rating', async (req, res) => {
   const userId = req.params.id;
   try {
     const result = await db.query(
-      `SELECT 
-         COALESCE(ROUND(AVG(rating)::numeric, 1), 5.0) AS average_rating, 
-         COUNT(id) AS total_reviews 
-       FROM reviews 
+      `SELECT
+         COALESCE(ROUND(AVG(rating)::numeric, 1), 5.0) AS average_rating,
+         COUNT(id) AS total_reviews
+       FROM reviews
        WHERE reviewed_user_id = $1`,
       [userId]
     );
@@ -357,9 +436,9 @@ router.post('/verify-driver', async (req, res) => {
   try {
     const { user_id, document_url } = req.body;
     const result = await db.query(
-      `UPDATE users 
+      `UPDATE users
        SET verification_status = 'pending', profile_image_url = COALESCE($1, profile_image_url)
-       WHERE id = $2 
+       WHERE id = $2
        RETURNING id, name, email, role, verification_status`,
       [document_url, user_id]
     );
@@ -387,16 +466,17 @@ router.put('/profile/:id', async (req, res) => {
   try {
     const userId = req.params.id;
     const { name, first_name, last_name, phone } = req.body;
+    const normalizedUpdatePhone = phone ? normalizePhone(phone).e164Phone : null;
 
     const updatedUser = await db.query(
-      `UPDATE users 
-       SET name = COALESCE($1, name), 
+      `UPDATE users
+       SET name = COALESCE($1, name),
            first_name = COALESCE($2, first_name),
            last_name = COALESCE($3, last_name),
-           phone = COALESCE($4, phone) 
-       WHERE id = $5 
+           phone = COALESCE($4, phone)
+       WHERE id = $5
        RETURNING id, name, first_name, last_name, username, email, phone, role, verification_status`,
-      [name, first_name, last_name, phone, userId]
+      [name, first_name, last_name, normalizedUpdatePhone, userId]
     );
 
     if (updatedUser.rows.length === 0) {
@@ -406,7 +486,7 @@ router.put('/profile/:id', async (req, res) => {
     res.json({ message: 'Profile updated successfully!', user: updatedUser.rows[0] });
   } catch (err) {
     console.error('Database Error:', err.message);
-    res.status(500).json({ error: 'Server Error' });
+    return handlePgUniqueError(err, res, 'Server Error');
   }
 });
 
@@ -523,7 +603,7 @@ router.post('/mpin-login', async (req, res) => {
 
     const token = jwt.sign(
       { userId: user.id, role: user.role },
-      process.env.JWT_SECRET || 'super_secure_jwt_secret_key_change_in_production_2026',
+      JWT_SECRET,
       { expiresIn: '7d' }
     );
 
@@ -564,7 +644,7 @@ router.post('/biometric-login', async (req, res) => {
 
     const token = jwt.sign(
       { userId: user.id, role: user.role },
-      process.env.JWT_SECRET || 'super_secure_jwt_secret_key_change_in_production_2026',
+      JWT_SECRET,
       { expiresIn: '7d' }
     );
 
@@ -583,44 +663,5 @@ router.post('/biometric-login', async (req, res) => {
     return res.status(500).json({ error: 'Server Error during biometric login' });
   }
 });
-
-// --- 13. UPDATE BIOMETRIC & MPIN PREFERENCES (Profile Security) ---
-// router.post('/profile/update-security', async (req, res) => {
-//   try {
-//     const { user_id, mpin, is_biometric_enabled } = req.body;
-//     if (!user_id) {
-//       return res.status(400).json({ error: 'User ID is required.' });
-//     }
-
-//     let updateQuery = 'UPDATE users SET updated_at = NOW()';
-//     let queryParams = [];
-//     let paramIndex = 1;
-
-//     if (mpin && mpin.length === 6) {
-//       const hashedMpin = await bcrypt.hash(mpin.trim(), 10);
-//       updateQuery += `, mpin_hash = $${paramIndex++}`;
-//       queryParams.push(hashedMpin);
-//     }
-
-//     if (typeof is_biometric_enabled === 'boolean') {
-//       updateQuery += `, is_biometric_enabled = $${paramIndex++}`;
-//       queryParams.push(is_biometric_enabled);
-//     }
-
-//     updateQuery += ` WHERE id = $${paramIndex} RETURNING id, is_biometric_enabled`;
-//     queryParams.push(user_id);
-
-//     const result = await db.query(updateQuery, queryParams);
-
-//     return res.json({
-//       success: true,
-//       message: 'Security settings updated successfully!',
-//       user: result.rows[0],
-//     });
-//   } catch (err) {
-//     console.error('Update security error:', err.message);
-//     return res.status(500).json({ error: 'Server Error while updating security settings' });
-//   }
-// });
 
 module.exports = router;
