@@ -31,7 +31,7 @@ const initCronJobs = () => {
         const bookingsRes = await client.query(
           `SELECT id, ride_id, rider_id
            FROM bookings
-           WHERE ride_id = ANY($1::uuid[]) AND booking_status = 'confirmed'`,
+           WHERE ride_id = ANY($1::uuid[]) AND booking_status IN ('confirmed', 'pending')`,
           [rideIds]
         );
         affectedBookings = bookingsRes.rows;
@@ -39,8 +39,10 @@ const initCronJobs = () => {
         await client.query(
           `UPDATE rides
            SET status = 'cancelled',
-               cancellation_reason = COALESCE(cancellation_reason, 'Auto-cancelled after 1 hour delay'),
                cancelled_at = NOW(),
+               cancelled_by = NULL,
+               cancelled_source = 'system',
+               cancellation_reason = COALESCE(cancellation_reason, 'Auto-cancelled after 1 hour delay'),
                updated_at = NOW()
            WHERE id = ANY($1::uuid[])`,
           [rideIds]
@@ -48,10 +50,13 @@ const initCronJobs = () => {
 
         await client.query(
           `UPDATE bookings
-           SET booking_status = 'cancelled',
-               cancellation_reason = COALESCE(cancellation_reason, 'Ride auto-cancelled after 1 hour delay'),
-               cancelled_at = NOW()
-           WHERE ride_id = ANY($1::uuid[]) AND booking_status = 'confirmed'`,
+              SET booking_status = 'cancelled',
+              cancelled_at = NOW(),
+              cancelled_by = NULL,
+              cancelled_source = 'system',
+              cancellation_reason = COALESCE(cancellation_reason, 'Ride auto-cancelled after 1 hour delay'),
+              updated_at = NOW()              
+           WHERE ride_id = ANY($1::uuid[]) AND booking_status IN ('confirmed', 'pending')`,
           [rideIds]
         );
 

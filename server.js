@@ -229,3 +229,6 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log('Cron job initialization skipped or failed:', err.message);
   }
 });
+
+const aiRoutes = require('./routes/ai');
+app.use('/api', aiRoutes);
